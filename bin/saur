@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-SAUR_VERSION=0.3.1
+SAUR_VERSION=0.4.0
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 # ---------------------------------------------------------------------------
@@ -1657,6 +1657,18 @@ cmd_status() {
   done | sort -f | table $'SOURCE\tSTATUS\tCHANNEL\tSHA\tCHECKED\tPACKAGES'
 }
 
+# GitHub answers 502 now and then, and "gh release upload --clobber" deletes the old
+# asset before it sends the new one: giving up there leaves a mirror without a
+# database and blocks every later run. Uploading again is always safe.
+gh_retry() {
+  local n
+  for n in 1 2 3 4 5; do
+    "$@" && return 0
+    ((n == 5)) || { warn "GitHub request failed, attempt $n of 5"; sleep $((n * ${SAUR_RETRY_DELAY:-3})); }
+  done
+  return 1
+}
+
 cmd_release() {
   local sub=${1:-}
   shift || true
@@ -1702,20 +1714,21 @@ cmd_release() {
         name=${f##*/}; name=${name//:/.}; local_files[$name]=1
         [[ ${remote[$name]:-} == "$(stat -c %s "$f")" ]] || up+=("$f")
       done
-      ((${#up[@]} == 0)) || gh release upload "$tag" -R "$repo" --clobber "${up[@]}"
+      ((${#up[@]} == 0)) || gh_retry gh release upload "$tag" -R "$repo" --clobber "${up[@]}"
       # Database last, so the mirror never points at packages it lacks.
       local -a dbf
       mapfile -t dbf < <(db_files)
       for f in "${dbf[@]}"; do local_files[${f##*/}]=1; done
-      gh release upload "$tag" -R "$repo" --clobber "${dbf[@]}"
+      gh_retry gh release upload "$tag" -R "$repo" --clobber "${dbf[@]}"
       if [[ -f $STATE ]]; then
         local_files[$NAME-state.tsv]=1
         mkdir -p "$WORK"
         cp "$STATE" "$WORK/$NAME-state.tsv"
-        gh release upload "$tag" -R "$repo" --clobber "$WORK/$NAME-state.tsv"
+        gh_retry gh release upload "$tag" -R "$repo" --clobber "$WORK/$NAME-state.tsv"
       fi
       for name in "${!remote[@]}"; do
-        [[ -n ${local_files[$name]:-} ]] || gh release delete-asset "$tag" "$name" -R "$repo" -y
+        [[ -n ${local_files[$name]:-} ]] ||
+          gh release delete-asset "$tag" "$name" -R "$repo" -y || warn "could not delete the old asset $name, the next run will"
       done
       ok "release synced: ${#up[@]} package(s) uploaded"
       ;;
@@ -1810,6 +1823,51 @@ EOF
     status) systemctl --user list-timers saur-build.timer --no-pager; systemctl --user status saur-serve.service --no-pager || true ;;
     *) die "unknown timer action: $sub (install|remove|status)" ;;
   esac
+}
+
+# Release a project: tag the published default branch with the next version.
+cmd_bump() {
+  local want=patch dry=0
+  while (($#)); do
+    case $1 in
+      -n|--dry-run) dry=1 ;;
+      -h|--help) help_cmd bump; return ;;
+      -*) die "unknown flag: $1" ;;
+      *) want=${1#v} ;;
+    esac
+    shift
+  done
+  local top def last='' next files
+  top=$(git -C "$START_DIR" rev-parse --show-toplevel 2>/dev/null) || die "not in a git repository: $START_DIR"
+  cd "$top"
+  git fetch -q --tags origin || die "cannot reach origin"
+  def=$(git symbolic-ref -q --short refs/remotes/origin/HEAD || echo origin/main)
+  [[ $(git rev-parse HEAD) == "$(git rev-parse "$def")" ]] || die "not at $def: versions are tagged on published code (git checkout ${def#origin/} && git pull)"
+  last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null) || last=
+  last=${last#v}
+  [[ -z $last || $last == *-* || $(git rev-list --count "v$last..HEAD") != 0 ]] || die "nothing new since v$last"
+  local core=${last%%-*} a b c
+  IFS=. read -r a b c <<<"${core:-0.0.0}"
+  a=${a:-0} b=${b:-0} c=${c:-0}
+  case $want in
+    major) next=$((a + 1)).0.0 ;;
+    minor) next=$a.$((b + 1)).0 ;;
+    # 1.0.0-rc.1 is followed by 1.0.0, not by 1.0.1
+    patch) if [[ $last == *-* ]]; then next=$core; else next=$a.$b.$((c + 1)); fi ;;
+    *) next=$want ;;
+  esac
+  [[ $next =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || die "not a version: $next (major, minor, patch, X.Y.Z or X.Y.Z-rc.N)"
+  if [[ -n $last ]] && (($(vercmp "${next//-/}" "${last//-/}") <= 0)); then die "$next is not newer than $last"; fi
+  # Some projects repeat the version in files. They have to say the new one already.
+  if [[ -n $last ]]; then
+    files=$(git grep -nE "(version|VERSION|pkgver)[\"' ]*[:=]+ *[\"']?${last//./\\.}([\"',; ]|\$)" -- flake.nix '*package.json' '*plugin.json' Cargo.toml '*/VERSION' bin ':!node_modules' ':!vendor' || true)
+    [[ -z $files ]] || die "still at $last, change these to $next in a pull request first:"$'\n'"$files"
+  fi
+  info "${last:+v$last -> }v$next, $(git rev-list --count ${last:+"v$last.."}HEAD) commit(s)"
+  if ((dry)); then return; fi
+  git tag -a "v$next" -m "v$next"
+  git push -q origin "v$next" || { git tag -d "v$next" >/dev/null; die "could not push the tag"; }
+  ok "tagged v$next; SAUR publishes it with the next run"
 }
 
 cmd_extra() {
@@ -2059,6 +2117,7 @@ ${B}COMMANDS${R}
   ${ACC}verify${R}      check every signature against SAUR_KEY
   ${ACC}timer${R}       install|remove|status systemd user units (nightly build + server)
   ${ACC}extra${R}       ls|add|rm repos outside the org
+  ${ACC}bump${R}        release the project you are in: tag it with the next version
   ${ACC}config${R}      print the effective configuration
   ${ACC}doctor${R}      check required tools
   ${ACC}init${R}        create a config for a self-hosted instance
@@ -2148,6 +2207,10 @@ EOF
       "--ex / --stable force the channel (a PKGBUILD's _saur_channel still wins)." ;;
     config) printf '%s\n' "${B}saur config${R} [--json]" "" "Print the effective configuration (defaults < saur.conf < saur.local.conf < env)." ;;
     doctor) printf '%s\n' "${B}saur doctor${R}" "" "Check the tools SAUR needs and whether the signing key is usable." ;;
+    bump) printf '%s\n' "${B}saur bump${R} [major|minor|patch|X.Y.Z] [-n|--dry-run]" "" \
+      "Tag the published default branch of the current repo with the next version (default:" \
+      "patch) and push the tag. The package takes its version from that tag." \
+      "Stops when files such as flake.nix or package.json still name the old version." ;;
     init) printf '%s\n' "${B}saur init${R}" "" "Create saur.conf, repos.extra and repos.ignore in SAUR_HOME." ;;
     clean) printf '%s\n' "${B}saur clean${R} [--all]" "" "Remove clones and logs (--all: the whole work dir, incl. pacman cache)." ;;
     completion) printf '%s\n' "${B}saur completion${R} bash|zsh|fish" "" "Print a completion script. Example: saur completion zsh > ~/.zfunc/_saur" ;;
@@ -2163,7 +2226,7 @@ cmd_completion() {
 _saur() {
   local cur=${COMP_WORDS[COMP_CWORD]} cmd=${COMP_WORDS[1]}
   if ((COMP_CWORD == 1)); then
-    COMPREPLY=($(compgen -W "run build scan site list status serve release key sign verify timer extra config doctor init clean completion help version --home --quiet --no-color --version --help" -- "$cur")); return
+    COMPREPLY=($(compgen -W "run build scan site list status serve release key sign verify timer extra bump config doctor init clean completion help version --home --quiet --no-color --version --help" -- "$cur")); return
   fi
   case $cmd in
     run|build) COMPREPLY=($(compgen -W "--force --retry-failed --dry-run --native --container --help" -- "$cur")) ;;
@@ -2175,10 +2238,11 @@ _saur() {
     sign) COMPREPLY=($(compgen -W "--force --help" -- "$cur")) ;;
     verify) COMPREPLY=($(compgen -W "--all --json --help" -- "$cur")) ;;
     timer) COMPREPLY=($(compgen -W "install remove status --at --port" -- "$cur")) ;;
+    bump) COMPREPLY=($(compgen -W "major minor patch --dry-run --help" -- "$cur")) ;;
     extra) COMPREPLY=($(compgen -W "ls add rm --ex --stable" -- "$cur")) ;;
     clean) COMPREPLY=($(compgen -W "--all" -- "$cur")) ;;
     completion) COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur")) ;;
-    help) COMPREPLY=($(compgen -W "run build scan site list status serve release key sign verify timer extra config doctor init clean completion" -- "$cur")) ;;
+    help) COMPREPLY=($(compgen -W "run build scan site list status serve release key sign verify timer extra bump config doctor init clean completion" -- "$cur")) ;;
   esac
 }
 complete -F _saur saur
@@ -2202,6 +2266,7 @@ _saur() {
     'verify:check every signature'
     'timer:manage systemd user units'
     'extra:manage repos outside the org'
+    'bump:tag the current project with the next version'
     'config:print the effective configuration'
     'doctor:check required tools'
     'init:create a self-hosting config'
@@ -2233,6 +2298,7 @@ _saur() {
         sign) _arguments '(-f --force)'{-f,--force}'[re-sign everything]' ;;
         verify) _arguments '(-a --all)'{-a,--all}'[list every file]' '--json[JSON output]' ;;
         timer) _arguments '1:action:(install remove status)' '--at[systemd calendar]:calendar:' '(-p --port)'{-p,--port}'[port]:port:' ;;
+        bump) _arguments '1:version:(major minor patch)' '(-n --dry-run)'{-n,--dry-run}'[only show the next version]' ;;
         extra) _arguments '1:action:(ls add rm)' '(-x --ex)'{-x,--ex}'[experimental channel]' '(-s --stable)'{-s,--stable}'[stable channel]' '*:repo:' ;;
         clean) _arguments '--all[remove the whole work dir]' ;;
         completion) _values shell bash zsh fish ;;
@@ -2245,7 +2311,7 @@ EOF
     ;;
     fish) cat <<'EOF'
 # fish completion for saur
-set -l cmds run build scan site list status serve release key sign verify timer extra config doctor init clean completion help version
+set -l cmds run build scan site list status serve release key sign verify timer extra bump config doctor init clean completion help version
 complete -c saur -f
 complete -c saur -n "not __fish_seen_subcommand_from $cmds" -s H -l home -r -d 'SAUR home'
 complete -c saur -n "not __fish_seen_subcommand_from $cmds" -s q -l quiet -d 'Only warnings and errors'
@@ -2264,6 +2330,7 @@ complete -c saur -n "not __fish_seen_subcommand_from $cmds" -a sign -d 'Sign wha
 complete -c saur -n "not __fish_seen_subcommand_from $cmds" -a verify -d 'Check every signature'
 complete -c saur -n "not __fish_seen_subcommand_from $cmds" -a timer -d 'systemd user units'
 complete -c saur -n "not __fish_seen_subcommand_from $cmds" -a extra -d 'Repos outside the org'
+complete -c saur -n "not __fish_seen_subcommand_from $cmds" -a bump -d 'Tag the current project with the next version'
 complete -c saur -n "not __fish_seen_subcommand_from $cmds" -a config -d 'Effective configuration'
 complete -c saur -n "not __fish_seen_subcommand_from $cmds" -a doctor -d 'Check tools'
 complete -c saur -n "not __fish_seen_subcommand_from $cmds" -a init -d 'Create self-hosting config'
@@ -2295,6 +2362,8 @@ complete -c saur -n "__fish_seen_subcommand_from verify" -s a -l all -d 'List ev
 complete -c saur -n "__fish_seen_subcommand_from verify" -l json -d 'JSON output'
 complete -c saur -n "__fish_seen_subcommand_from timer" -a 'install remove status'
 complete -c saur -n "__fish_seen_subcommand_from extra" -a 'ls add rm'
+complete -c saur -n "__fish_seen_subcommand_from bump" -a 'major minor patch'
+complete -c saur -n "__fish_seen_subcommand_from bump" -s n -l dry-run -d 'Only show the next version'
 complete -c saur -n "__fish_seen_subcommand_from clean" -l all -d 'Remove the whole work dir'
 complete -c saur -n "__fish_seen_subcommand_from completion" -a 'bash zsh fish'
 EOF
@@ -2330,6 +2399,7 @@ main() {
   done
   CMD=${1:-help}
   shift || true
+  START_DIR=$PWD
   resolve_home; load_config
   # All paths are absolute now. Leave the checkout so git never trips over its .git
   # (e.g. a worktree's gitfile pointing at a host path inside a container).
@@ -2348,6 +2418,7 @@ main() {
     verify) cmd_verify "$@" ;;
     timer) cmd_timer "$@" ;;
     extra) cmd_extra "$@" ;;
+    bump) cmd_bump "$@" ;;
     config) cmd_config "$@" ;;
     doctor) cmd_doctor "$@" ;;
     init) cmd_init "$@" ;;
