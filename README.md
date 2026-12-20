@@ -129,14 +129,14 @@ nightly cron / push / manual / repository_dispatch
 ```
 
 - **Change detection.** A branch is rebuilt when its HEAD moves, so new code and PKGBUILD edits both count. Branches without a PKGBUILD are remembered too, and nothing gets cloned until they change.
-- **Upgrades that actually upgrade.** If a PKGBUILD has a static `pkgver` and the code changed, SAUR bumps `pkgrel` past the published one. Without that, `pacman -Syu` would never notice the new build. `-git` packages with `pkgver()` version themselves.
+- **Upgrades that actually upgrade.** If a PKGBUILD has a static `pkgver` and the code changed, SAUR bumps `pkgrel` past the published one. Without that, `pacman -Syu` would never notice the new build. Packages that take their version from tags (below) never need it.
 - **Failures stay local.** A broken package keeps its last good build online. It is retried when its repo changes, or by hand with `--retry-failed`. Every run writes a summary table in the Actions tab.
 - **Cleanup.** Packages from repos or branches that were deleted, merged, archived or lost their PKGBUILD are unpublished.
 - **Dependencies.** Packages can depend on each other: the repo being built is visible to pacman during the build.
 
 ## Add your project
 
-Put a `PKGBUILD` in a public repo under [Szmelc-INC](https://github.com/Szmelc-INC), at the root or in a folder like `packaging/arch/`. Folders named `tests/`, `examples/`, `vendor/` and similar are skipped. It appears after the next nightly run, or right away if you run the workflow by hand: *Actions → build → Run workflow*.
+Put a `PKGBUILD` in a public repo under [Szmelc-INC](https://github.com/Szmelc-INC), at `packaging/arch/PKGBUILD`. Folders named `tests/`, `examples/`, `vendor/` and similar are skipped. It appears after the next nightly run, or right away if you run the workflow by hand: *Actions → build → Run workflow*.
 
 Push a branch with a changed PKGBUILD or code and it shows up as `foo-ex` in `[saur-ex]`. Merge it and the experimental build goes away; the stable `foo` picks up the change.
 
@@ -150,6 +150,34 @@ https://codeberg.org/someone/thing.git
 ```
 
 To keep a repo out, list it in [`repos.ignore`](repos.ignore).
+
+### Names and versions
+
+Every Szmelc package follows the same three rules.
+
+1. **Place:** one file, `packaging/arch/PKGBUILD`.
+2. **Name:** the plain name of the program. No `-git`, no `-bin`.
+3. **Version:** the last `vX.Y.Z` tag on the default branch, and nothing else.
+
+| the code is | version |
+|---|---|
+| on the tag `v0.2.0` | `0.2.0` |
+| 5 commits later | `0.2.0.r5.abc1234` |
+| on `v1.0.0-rc.1` | `1.0.0rc.1`, older than `1.0.0` |
+
+pacman orders these correctly, so every commit on the default branch is an upgrade and a release is just a tag. In the PKGBUILD:
+
+```bash
+pkgver() {
+  cd "$pkgname"   # the checkout
+  git describe --long --tags --abbrev=7 --match 'v[0-9]*' |
+    sed -E 's/^v//; s/-([0-9]+)-g([0-9a-f]+)$/.r\1.\2/; s/\.r0\.[0-9a-f]+$//; s/-//g'
+}
+```
+
+To release, run `saur bump` (patch), `saur bump minor` or `saur bump major` on the published default branch. Fixes are a patch, new features a minor, and anything that breaks a command, flag, config key or file format a major. `saur bump` stops when `flake.nix` or `package.json` still name the old version.
+
+Renaming a package? Put the old name in both `conflicts` and `replaces`, and `pacman -Syu` swaps it.
 
 ### Rebuild on push (optional)
 
@@ -200,13 +228,14 @@ Signing works the same away from GitHub: with the SAUR secret key in your gpg ke
 | `saur sign [-f]` | sign every package, database and list that lacks a valid signature |
 | `saur verify [-a] [--json]` | check every signature against `SAUR_KEY`, exit 1 on any problem |
 | `saur timer install\|remove\|status` | systemd user units for self-hosting |
+| `saur bump [major\|minor\|patch\|X.Y.Z] [-n]` | release the project you are in: tag it with the next version |
 | `saur extra ls\|add\|rm [--ex\|--stable]` | manage `repos.extra` |
 | `saur config [--json]` · `saur doctor` · `saur init` · `saur clean` | config, checks, setup, cleanup |
 | `saur completion bash\|zsh\|fish` | shell completion |
 
 Global flags: `-H/--home DIR`, `-q/--quiet`, `--no-color` (or `NO_COLOR`). Use `saur help <command>` for details. Configuration lives in [`saur.conf`](saur.conf). `saur.local.conf` (gitignored) and `SAUR_*` env vars override it.
 
-Install the tool itself with `sudo pacman -S saur/saur` once the repo is added, or `cd packaging && makepkg -si`, or `nix run github:Szmelc-INC/SAUR`.
+Install the tool itself with `sudo pacman -S saur/saur` once the repo is added, or `cd packaging/arch && makepkg -si`, or `nix run github:Szmelc-INC/SAUR`.
 
 ## Limits worth knowing
 

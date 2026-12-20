@@ -7,7 +7,7 @@ A change is done only when everything it touches is done. Never leave half of a 
 - `bin/saur`: the code, `--help` text (global and per command), and bash/zsh/fish completions.
 - The generated site (`saur site`: `index.html`, `packages.json`, `packages.txt`, `add`/`add-ex`) whenever packages, channels or metadata change.
 - Docs and config: `README.md`, `saur.conf` (with a comment per option), `CONFIG_VARS`, and the `load_config` defaults.
-- Packaging: bump the version together in `bin/saur` (`SAUR_VERSION`), `packaging/PKGBUILD` (`pkgver`) and `flake.nix` (`version`).
+- Packaging: bump the version together in `bin/saur` (`SAUR_VERSION`), `packaging/arch/PKGBUILD` (`pkgver`) and `flake.nix` (`version`).
 - CI: `.github/workflows/build.yml`, if the build or publish flow changes.
 - Verification on real data. `bin/saur release pull`, then `bin/saur site`, with `SAUR_OUT`/`SAUR_STATE`/`SAUR_WORK` pointing at a temporary directory. Look at the page in light and dark mode at desktop and phone width. Get a green CI run on the branch before calling it done.
 - Live checks after a merge: the main CI run succeeds, and the live site shows the change.

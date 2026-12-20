@@ -3,7 +3,7 @@
 # Packages the Szmelc AUR (SAUR) tool from the checkout this PKGBUILD lives in, so SAUR
 # publishes itself: cd packaging && makepkg -si
 pkgname=saur
-pkgver=0.3.1
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Build, publish and serve Szmelc AUR (SAUR): a self-updating, signed pacman repository with stable and experimental channels"
 arch=('any')
@@ -19,8 +19,15 @@ optdepends=(
   'darkhttpd: saur serve (preferred)'
 )
 
+pkgver() {
+  cd "$startdir"
+  # The version is the last v* tag, plus .r<commits>.<hash> when there are commits after it.
+  git describe --long --tags --abbrev=7 --match 'v[0-9]*' |
+    sed -E 's/^v//; s/-([0-9]+)-g([0-9a-f]+)$/.r\1.\2/; s/\.r0\.[0-9a-f]+$//; s/-//g'
+}
+
 package() {
-  local root="$startdir/.."
+  local root="$startdir/../.."
   install -Dm755 "$root/bin/saur" "$pkgdir/usr/bin/saur"
 
   "$root/bin/saur" completion bash | install -Dm644 /dev/stdin "$pkgdir/usr/share/bash-completion/completions/saur"
