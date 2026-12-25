@@ -151,9 +151,9 @@ Push a branch with a changed PKGBUILD or code and it shows up as `foo-ex` in `[s
 Repos from elsewhere (a personal account, Codeberg, anything git) go in [`repos.extra`](repos.extra):
 
 ```
-serainox420/some-tool                     # every branch, like an org repo
-serainox420/other-tool@dev                # only this branch, as the main source
-serainox420/wild-idea@wip experimental    # force a channel
+sernik77/some-tool                     # every branch, like an org repo
+sernik77/other-tool@dev                # only this branch, as the main source
+sernik77/wild-idea@wip experimental    # force a channel
 https://codeberg.org/someone/thing.git
 ```
 
