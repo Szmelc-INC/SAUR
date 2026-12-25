@@ -55,7 +55,7 @@ table() {
 CONFIG_VARS=(SAUR_NAME SAUR_EX_SUFFIX SAUR_ORG SAUR_ARCH SAUR_URL SAUR_MIRRORS SAUR_GH_REPO SAUR_INCLUDE_FORKS
   SAUR_INCLUDE_ARCHIVED SAUR_INCLUDE_PRIVATE SAUR_IGNORE_PATHS SAUR_ALL_BRANCHES SAUR_IGNORE_BRANCHES
   SAUR_BUILD_TIMEOUT SAUR_NOCHECK SAUR_SIGN SAUR_KEY SAUR_KEYFILE
-  SAUR_COLOR SAUR_EX_COLOR SAUR_SILVER SAUR_AQUA SAUR_HOMEPAGE SAUR_CORE_URL
+  SAUR_COLOR SAUR_EX_COLOR SAUR_WIN_COLOR SAUR_SILVER SAUR_AQUA SAUR_HOMEPAGE SAUR_CORE_URL
   SAUR_IMAGE SAUR_ENGINE SAUR_PACKAGER SAUR_WORK SAUR_OUT SAUR_STATE SAUR_PORT SAUR_JOBS)
 
 resolve_home() {
@@ -84,7 +84,7 @@ load_config() {
   SAUR_ALL_BRANCHES=1 SAUR_IGNORE_BRANCHES='^(dependabot|renovate)/|^gh-pages$'
   SAUR_BUILD_TIMEOUT=3600 SAUR_NOCHECK=0
   SAUR_SIGN=auto SAUR_KEY= SAUR_KEYFILE=keys/saur.asc
-  SAUR_COLOR=#105c5c SAUR_EX_COLOR=#750f0f SAUR_SILVER=#c0c0c0 SAUR_AQUA=#7fffd4
+  SAUR_COLOR=#105c5c SAUR_EX_COLOR=#750f0f SAUR_WIN_COLOR=#0078d4 SAUR_SILVER=#c0c0c0 SAUR_AQUA=#7fffd4
   SAUR_HOMEPAGE=https://szmelc.com SAUR_CORE_URL=https://szmelc-inc.github.io/szmelc-core
   SAUR_IMAGE=docker.io/library/archlinux:base-devel SAUR_ENGINE=
   SAUR_PACKAGER='SAUR <https://github.com/Szmelc-INC/SAUR>'
@@ -1320,8 +1320,8 @@ cmd_site() {
   write_add_script "$OUT/add-ex" 1
   sign_site
 
-  local color excolor silver aqua
-  color=$(site_color SAUR_COLOR '#105c5c') excolor=$(site_color SAUR_EX_COLOR '#750f0f')
+  local color excolor wincolor silver aqua
+  color=$(site_color SAUR_COLOR '#105c5c') excolor=$(site_color SAUR_EX_COLOR '#750f0f') wincolor=$(site_color SAUR_WIN_COLOR '#0078d4')
   silver=$(site_color SAUR_SILVER '#c0c0c0') aqua=$(site_color SAUR_AQUA '#7fffd4')
   local rows='' ch n v desc fn csz bd u repo src built sig
   if [[ -n $recs ]]; then
@@ -1366,7 +1366,20 @@ cmd_site() {
       warn "cannot read $core/catalog.json: the Windows tab shows only how to get Szmelc Core"; catalog=''
     fi
     if [[ -n $catalog ]]; then
-      wrows=$(jq -r --slurpfile pk "$OUT/packages.json" '
+      # Standalone downloads: the files of each compiled app's newest release (the ones Core
+      # itself takes on Windows), linked through the tag so a link never goes stale.
+      local dl='{}' app repo tag base sums
+      while IFS=$'\t' read -r app repo; do
+        tag=$(curl -fsSI --max-time 10 "https://github.com/$repo/releases/latest" 2>/dev/null \
+          | tr -d '\r' | sed -n 's|^[Ll]ocation: .*/releases/tag/||p') || tag=''
+        [[ -n $tag ]] || continue
+        base=https://github.com/$repo/releases/download/$tag
+        sums=$(curl -fsSL --max-time 10 "$base/SHA256SUMS" 2>/dev/null) || continue
+        dl=$(jq -c --arg app "$app" --arg tag "$tag" --arg base "$base" --arg sums "$sums" '.[$app] = {tag: $tag, base: $base,
+          files: [$sums | split("\n")[] | split(" ") | last | ltrimstr("*") | select(test("_windows_(amd64|arm64)\\.exe$"))]}' <<<"$dl")
+      done < <(jq -r '.apps[] | select(((.os // []) | length == 0 or index("windows"))
+          and ((.build.type // "") | IN("go", "make", "cc")) and (.repo | test("^https?://") | not)) | [.name, .repo] | @tsv' <<<"$catalog")
+      wrows=$(jq -r --slurpfile pk "$OUT/packages.json" --argjson dl "$dl" '
         def h: tostring | @html;
         ($pk[0] | map(select(.channel == "stable") | {key: .name, value: .}) | from_entries) as $p
         | [.apps[] | select(((.os // []) | length == 0 or index("windows"))
@@ -1380,12 +1393,26 @@ cmd_site() {
         | ([(.needs // [])[] | select(. != "bash")]
            + (if $kind == "bash script" then ["Git for Windows"] else [] end)) as $needs
         | (.repo | if test("^https?://") then . else "https://github.com/" + . end) as $url
+        | $dl[.name] as $r
+        | (if (.build.type | IN("go", "make", "cc")) then
+             [(.build.out // {}) | keys[] as $p | ($r.files // [])[]
+              | select(startswith($p + "_") and (.[($p | length) + 1:] | test("^(v[0-9][^_]*_)?windows_(amd64|arm64)\\.exe$")))
+              | {label: ($p + ".exe"), note: (if test("_arm64") then "ARM64" else "x64" end), url: ($r.base + "/" + .)}]
+           elif .build.type == "copy" then
+             [(.build.out // {}) | to_entries[] | {label: .key, note: (.value | split("/") | last), url: ($url + "/raw/HEAD/" + .value)}]
+           else [{label: "the whole app", note: "ZIP", url: ($url + "/archive/HEAD.zip")}] end) as $files
+        | (if ($files | length) > 0 and $r then $r.tag | ltrimstr("v") else ($s.version // "-") | sub("-[0-9.]+$"; "") end) as $ver
         | "<tr data-name=\"\(.name | h)\"><td class=\"pkg\"><a href=\"\($url | h)\">\(.name | h)</a></td>"
-          + "<td class=\"ver\"><code>\(($s.version // "-") | sub("-[0-9.]+$"; "") | h)</code></td>"
+          + "<td class=\"ver\"><code>\($ver | h)</code></td>"
           + "<td class=\"cmds\">\((.build.out // {}) | keys | map("<code>" + h + "</code>") | join(" "))</td>"
           + "<td class=\"desc\">\(($s.description // .desc // "") | h)</td>"
           + "<td class=\"kind\">\($kind)\(if ($needs | length) > 0 then "<small>needs " + ($needs | map(h) | join(", ")) + "</small>" else "" end)</td>"
-          + "<td class=\"act\"><button class=\"cp\" data-cp=\"szmelc install \(.name | h)\" title=\"copy: szmelc install \(.name | h)\">install</button></td></tr>"
+          + "<td class=\"act\"><button class=\"cp\" data-cp=\"szmelc install \(.name | h)\" title=\"copy: szmelc install \(.name | h)\">install</button>"
+          + "<details class=\"dl\"><summary title=\"download it yourself, without Szmelc Core\">download</summary><div class=\"menu\">"
+          + ($files | map("<a href=\"\(.url | h)\">\(.label | h)<small>\(.note | h)</small></a>") | join(""))
+          + (if ($files | length) > 0 and $r then "<div class=\"sep\"></div><a href=\"\($r.base | h)/SHA256SUMS\">SHA256SUMS<small>\($r.tag | h)</small></a>"
+             elif ($files | length) == 0 then "<a href=\"\($url | h)/releases\">no ready .exe yet<small>releases</small></a>" else "" end)
+          + "</div></details></td></tr>"
         ' <<<"$catalog")
       win_n=$(grep -c '^<tr' <<<"$wrows" || true)
     fi
@@ -1484,12 +1511,13 @@ gpg --import key.asc && gpg --verify add.asc add && sudo bash add")
 <link rel="alternate" type="application/atom+xml" title="Szmelc AUR: new packages" href="feed.xml">
 <script>try { if (localStorage.getItem('saur-theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch (e) {}</script>
 <style>
-:root { --brand:${color}; --brand-ex:${excolor}; --silver-base:${silver}; --aqua:${aqua};
+:root { --brand:${color}; --brand-ex:${excolor}; --brand-win:${wincolor}; --silver-base:${silver}; --aqua:${aqua};
   --bg:#0b0b0b; --surface:#131313; --raise:#1b1b1b; --fg:#e8e8e8; --mute:#8e8e8e; --line:#262626;
   --silver:var(--silver-base); --tint:55%; color-scheme:dark; }
 :root[data-theme="light"] { --bg:#f3f3f3; --surface:#ffffff; --raise:#e9e9e9; --fg:#141414; --mute:#5b5b5b; --line:#d6d6d6;
   --silver:color-mix(in srgb, var(--silver-base), black 50%); --tint:0%; color-scheme:light; }
 body { --acc:var(--brand); }
+body[data-tab="windows"] { --acc:var(--brand-win); }
 body { --acc-t:color-mix(in srgb, var(--acc), white var(--tint)); --ex-t:color-mix(in srgb, var(--brand-ex), white var(--tint)); }
 * { box-sizing:border-box; }
 html { background:var(--bg); }
@@ -1553,6 +1581,14 @@ table.ref td { padding:6px 10px; } table.ref td:first-child { white-space:nowrap
 td.cmds code { display:inline-block; margin:0 6px 2px 0; color:var(--fg); }
 td.kind { font-size:13px; color:var(--silver); white-space:nowrap; } td.kind small { display:block; color:var(--mute); white-space:normal; }
 body[data-tab="windows"] #sort { display:none; }
+.dl { position:relative; display:inline-block; margin-left:6px; }
+.dl summary { list-style:none; cursor:pointer; padding:2px 8px; font-size:12px; border:1px solid var(--line); border-radius:6px; background:var(--raise); color:var(--silver); }
+.dl summary:hover { border-color:var(--acc); color:var(--fg); } .dl summary::-webkit-details-marker { display:none; }
+.dl[open] summary { background:var(--acc); border-color:var(--acc); color:#fff; }
+.menu { position:absolute; right:0; top:calc(100% + 4px); z-index:5; display:flex; flex-direction:column; min-width:200px; padding:4px; background:var(--surface); border:1px solid var(--line); border-radius:8px; box-shadow:0 6px 24px #0006; }
+.act .menu a { margin:0; padding:6px 10px; border-radius:6px; color:var(--fg); font-size:13px; white-space:nowrap; }
+.act .menu a:hover { background:var(--raise); text-decoration:none; }
+.menu a small { color:var(--mute); margin-left:6px; } .menu .sep { border-top:1px solid var(--line); margin:4px 0; }
 .bar { display:flex; gap:8px; margin:4px 0 12px; }
 .bar input, .bar select { padding:9px 12px; border:1px solid var(--line); border-radius:8px; background:var(--surface); }
 .bar input { flex:1; min-width:0; }
@@ -1698,6 +1734,10 @@ document.addEventListener('click', (e) => {
     b.textContent = 'copied'; b.classList.add('done');
     setTimeout(() => { b.textContent = label; b.classList.remove('done'); }, 1200);
   });
+});
+// One download menu open at a time; a click anywhere else closes it.
+document.addEventListener('click', (e) => {
+  for (const d of document.querySelectorAll('details.dl[open]')) if (!d.contains(e.target)) d.open = false;
 });
 const saved = load('saur-sort');
 if (saved && sort.querySelector('option[value="' + saved + '"]')) { sort.value = saved; order(); }
@@ -2284,7 +2324,10 @@ EOF
       "#windows). All holds the experimental builds too. The Windows tab lists what Szmelc Core installs" \
       "there, read from SAUR_CORE_URL/catalog.json with Core's own rule; empty SAUR_CORE_URL: no box, no tab." \
       "Filter (press /), sort, dark theme with a light toggle, links to SAUR_HOMEPAGE and GitHub." \
+      "Every Windows app has install (copies szmelc install NAME) and download: its .exe files from the" \
+      "newest release, linked by tag, or its scripts, or a ZIP; no Szmelc Core needed." \
       "Colors: SAUR_COLOR (accent, #105c5c), SAUR_EX_COLOR (experimental badge, #750f0f)," \
+      "SAUR_WIN_COLOR (Windows tab accent, #0078d4)," \
       "SAUR_SILVER (second accent, #c0c0c0), SAUR_AQUA (rare highlight, #7fffd4)." ;;
     key) cat <<EOF
 ${B}saur key${R} [show [--json] | export | gen [-n NAME] [-e EMAIL] [-u] [-f] | upload]
