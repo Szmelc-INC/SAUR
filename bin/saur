@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-SAUR_VERSION=0.4.0
+SAUR_VERSION=0.5.0
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 # ---------------------------------------------------------------------------
@@ -55,7 +55,7 @@ table() {
 CONFIG_VARS=(SAUR_NAME SAUR_EX_SUFFIX SAUR_ORG SAUR_ARCH SAUR_URL SAUR_MIRRORS SAUR_GH_REPO SAUR_INCLUDE_FORKS
   SAUR_INCLUDE_ARCHIVED SAUR_INCLUDE_PRIVATE SAUR_IGNORE_PATHS SAUR_ALL_BRANCHES SAUR_IGNORE_BRANCHES
   SAUR_BUILD_TIMEOUT SAUR_NOCHECK SAUR_SIGN SAUR_KEY SAUR_KEYFILE
-  SAUR_COLOR SAUR_EX_COLOR SAUR_SILVER SAUR_AQUA SAUR_HOMEPAGE
+  SAUR_COLOR SAUR_EX_COLOR SAUR_SILVER SAUR_AQUA SAUR_HOMEPAGE SAUR_CORE_URL
   SAUR_IMAGE SAUR_ENGINE SAUR_PACKAGER SAUR_WORK SAUR_OUT SAUR_STATE SAUR_PORT SAUR_JOBS)
 
 resolve_home() {
@@ -85,7 +85,7 @@ load_config() {
   SAUR_BUILD_TIMEOUT=3600 SAUR_NOCHECK=0
   SAUR_SIGN=auto SAUR_KEY= SAUR_KEYFILE=keys/saur.asc
   SAUR_COLOR=#105c5c SAUR_EX_COLOR=#750f0f SAUR_SILVER=#c0c0c0 SAUR_AQUA=#7fffd4
-  SAUR_HOMEPAGE=https://szmelc.com
+  SAUR_HOMEPAGE=https://szmelc.com SAUR_CORE_URL=https://szmelc-inc.github.io/szmelc-core
   SAUR_IMAGE=docker.io/library/archlinux:base-devel SAUR_ENGINE=
   SAUR_PACKAGER='SAUR <https://github.com/Szmelc-INC/SAUR>'
   SAUR_WORK=work SAUR_OUT=public SAUR_STATE=state SAUR_PORT=8080 SAUR_JOBS=8
@@ -1170,6 +1170,7 @@ write_add_script() { # file, experimental by default (0|1)
 # Szmelc AUR (SAUR) setup: adds the repository to /etc/pacman.conf, trusts its signing
 # key, syncs, says hi once. Running it again only updates what changed.
 # Flags: --ex also adds the experimental channel, --stable only the stable one.
+# Afterwards it suggests Szmelc Core (pacman -S saur/szmelc), which manages all Szmelc software.
 set -euo pipefail
 conf=${PACMAN_CONF:-/etc/pacman.conf}
 EOF
@@ -1239,11 +1240,15 @@ if ((${#added[@]} == 0)); then
 fi
 pacman -Syy
 count=$(pacman -Slq "$name" 2>/dev/null | wc -l)
+exline=''
 if grep -q "^\[$exname\]" "$conf"; then
   excount=$(pacman -Slq "$exname" 2>/dev/null | wc -l)
   exline="  ${b}Experimental:${r} [$exname] is on: ${excount} packages named *-ex, safe next to the stable ones."
-else
-  exline="  ${b}Experimental:${r} curl -fsSL $url/add-ex | sudo bash  ${d}(adds [$exname], packages named *-ex)${r}"
+fi
+# Szmelc Core manages all Szmelc software, here and on any other system.
+coreline=''
+if ! pacman -Q szmelc >/dev/null 2>&1 && pacman -Slq "$name" 2>/dev/null | grep -qx szmelc; then
+  coreline="  ${b}Core:${r}     sudo pacman -S $name/szmelc  ${d}(Szmelc Core: find, install and update all Szmelc software)${r}"
 fi
 sigline=''
 [[ -n $fpr ]] && sigline="  ${b}Signed:${r}   every package and database, key ${pretty}"
@@ -1256,8 +1261,9 @@ ${c}  ▄██ █▀█ ▀▄█ █▀▄${r}   ${d}This message shows once.
   ${b}Details:${r}  pacman -Si \$(pacman -Slq $name)
   ${b}Pick one:${r} pacman -Slq $name | fzf --preview 'pacman -Si $name/{}' | xargs -ro sudo pacman -S
   ${b}Install:${r}  sudo pacman -S $name/<package>
-$exline
-${sigline:+$sigline
+${coreline:+$coreline
+}${exline:+$exline
+}${sigline:+$sigline
 }  ${b}Web:${r}      $url
 
 MSG
@@ -1349,6 +1355,90 @@ cmd_site() {
   if ((last)); then last=$(date -u -d "@$last" '+%Y-%m-%d'); else last=-; fi
   local updated; updated=$(date -u '+%Y-%m-%d %H:%M UTC')
 
+  # Szmelc Core: the box that recommends it, and the Windows tab. Windows has no pacman, so that
+  # tab lists what Core installs there, from Core's catalog and with Core's own rule (availableOn).
+  # A catalog that cannot be read leaves the tab with only the install steps, never breaks the site.
+  local core=${SAUR_CORE_URL%/} corebox='' wintab='' winpanel='' wintable='' wrows='' win_n=0
+  if [[ -n $core ]]; then
+    local catalog='' corever corerepo cps cget
+    catalog=$(curl -fsS --max-time 20 --retry 2 "$core/catalog.json" 2>/dev/null) || catalog=''
+    if ! jq -e '.schema == 1 and (.apps | type == "array")' >/dev/null 2>&1 <<<"$catalog"; then
+      warn "cannot read $core/catalog.json: the Windows tab shows only how to get Szmelc Core"; catalog=''
+    fi
+    if [[ -n $catalog ]]; then
+      wrows=$(jq -r --slurpfile pk "$OUT/packages.json" '
+        def h: tostring | @html;
+        ($pk[0] | map(select(.channel == "stable") | {key: .name, value: .}) | from_entries) as $p
+        | [.apps[] | select(((.os // []) | length == 0 or index("windows"))
+            and ((.build.type // "") | IN("go", "copy", "tree", "make", "cc")))] | sort_by(.name)[]
+        | ($p[.name] // $p[.name + "-git"] // $p[.name + "-bin"]) as $s
+        | ([(.build.out // {})[]]) as $src
+        | (if (.build.type | IN("go", "make", "cc")) then "ready .exe"
+           elif any($src[]; test("\\.ps1$"; "i")) then "PowerShell script"
+           elif any($src[]; test("\\.(bat|cmd)$"; "i")) then "batch script"
+           else "bash script" end) as $kind
+        | ([(.needs // [])[] | select(. != "bash")]
+           + (if $kind == "bash script" then ["Git for Windows"] else [] end)) as $needs
+        | (.repo | if test("^https?://") then . else "https://github.com/" + . end) as $url
+        | "<tr data-name=\"\(.name | h)\"><td class=\"pkg\"><a href=\"\($url | h)\">\(.name | h)</a></td>"
+          + "<td class=\"ver\"><code>\(($s.version // "-") | sub("-[0-9.]+$"; "") | h)</code></td>"
+          + "<td class=\"cmds\">\((.build.out // {}) | keys | map("<code>" + h + "</code>") | join(" "))</td>"
+          + "<td class=\"desc\">\(($s.description // .desc // "") | h)</td>"
+          + "<td class=\"kind\">\($kind)\(if ($needs | length) > 0 then "<small>needs " + ($needs | map(h) | join(", ")) + "</small>" else "" end)</td>"
+          + "<td class=\"act\"><button class=\"cp\" data-cp=\"szmelc install \(.name | h)\" title=\"copy: szmelc install \(.name | h)\">install</button></td></tr>"
+        ' <<<"$catalog")
+      win_n=$(grep -c '^<tr' <<<"$wrows" || true)
+    fi
+    # Core itself is the SAUR package "szmelc"; its repo has the Windows binaries.
+    corever=$(jq -r 'map(select(.channel == "stable" and .name == "szmelc"))[0].version // "" | sub("-[0-9.]+$"; "")' "$OUT/packages.json")
+    corerepo=$(jq -r 'map(select(.channel == "stable" and .name == "szmelc"))[0].url // ""' "$OUT/packages.json")
+    [[ $corerepo == https://github.com/* ]] || corerepo=https://github.com/$SAUR_ORG/szmelc-core
+    corerepo=$(html_escape <<<"$corerepo")
+    cps=$(html_escape <<<"irm $core/get.ps1 | iex") cget=$(html_escape <<<"eval \"\$(curl -fsSL $core/get)\"")
+    corebox="<section class=\"core\" aria-label=\"Szmelc Core\">
+<h2>Szmelc Core$( if [[ -n $corever ]]; then printf ' <code class="tag">szmelc %s</code>' "$(html_escape <<<"$corever")"; fi )</h2>
+<p>One command that finds, installs, updates and switches all Szmelc software, on any system. Get it first, then <code>szmelc</code> handles the rest.</p>
+<div class=\"cg\">
+$( if [[ $(jq -r 'any(.[]; .channel == "stable" and .name == "szmelc")' "$OUT/packages.json") == true ]]; then
+     printf '<span class="lbl">Arch, after adding SAUR</span><div class="cmd"><pre>sudo pacman -S %s/szmelc</pre><button class="cp">copy</button></div>\n' "$strepo"
+   fi )<span class=\"lbl\">Linux · macOS · FreeBSD</span><div class=\"cmd\"><pre>${cget}</pre><button class=\"cp\">copy</button></div>
+<span class=\"lbl\">Windows · PowerShell</span><div class=\"cmd\"><pre>${cps}</pre><button class=\"cp\">copy</button></div>
+</div>
+<p class=\"foot\">The last two install nothing: one checked binary, for this terminal only. <code>szmelc install --user</code> keeps it. <a href=\"${corerepo}#readme\">More about Szmelc Core</a></p>
+</section>"
+    wintab="<button class=\"tab\" role=\"tab\" data-f=\"windows\" aria-selected=\"false\">Windows<small>${win_n}</small></button>"
+    winpanel="<div class=\"w\">
+<p><b>Windows</b> has no pacman: there, <b>Szmelc Core</b> (<code>szmelc</code>) installs everything below. Go and C apps come as ready <code>.exe</code> files from their releases, scripts get a <code>.cmd</code> launcher, and <code>szmelc update</code> keeps it all fresh. In PowerShell:</p>
+<ol class=\"steps\">
+<li><span>Try it. This installs nothing and lasts for this window:</span><div class=\"cmd\"><pre>${cps}</pre><button class=\"cp\">copy</button></div></li>
+<li><span>Keep it. This also adds it to your user PATH, so every new window knows <code>szmelc</code>:</span><div class=\"cmd\"><pre>szmelc install --user</pre><button class=\"cp\">copy</button></div></li>
+<li><span>Install apps (each row below copies its line), or run plain <code>szmelc</code> for the TUI:</span><div class=\"cmd\"><pre>szmelc install NAME</pre><button class=\"cp\">copy</button></div></li>
+</ol>
+<p>No PowerShell script? Download <code>szmelc.exe</code> yourself: <a href=\"${corerepo}/releases/latest/download/szmelc_windows_amd64.exe\">x64</a> · <a href=\"${corerepo}/releases/latest/download/szmelc_windows_arm64.exe\">ARM64</a> · <a href=\"${corerepo}/releases/latest/download/SHA256SUMS\">SHA256SUMS</a>.</p>
+<details class=\"manual\"><summary>Szmelc Core commands</summary><div class=\"in\">
+<table class=\"ref\"><tbody>
+<tr><td><code>szmelc</code></td><td>a simple TUI; every action there runs one of the commands below</td></tr>
+<tr><td><code>szmelc list [text]</code></td><td>Szmelc software that runs on this system</td></tr>
+<tr><td><code>szmelc info NAME</code></td><td>one app in detail</td></tr>
+<tr><td><code>szmelc install NAME…</code></td><td>installs an app, or a system package (winget, scoop) when the name is not Szmelc</td></tr>
+<tr><td><code>szmelc scan</code></td><td>what is installed: <code>Local: [0.1.1] / Remote: [17.04.0]</code></td></tr>
+<tr><td><code>szmelc update [NAME]</code></td><td>updates one app, or everything</td></tr>
+<tr><td><code>szmelc uninstall [NAME]</code></td><td>removes an app; without a name, szmelc itself</td></tr>
+<tr><td><code>szmelc on</code>, <code>off</code>, <code>toggle NAME</code></td><td>switches an app without uninstalling it; <code>shell</code> is the aliases and PATH, in both PowerShell profiles</td></tr>
+<tr><td><code>szmelc detect</code></td><td>system, package managers, tools</td></tr>
+<tr><td><code>szmelc config</code></td><td>settings</td></tr>
+</tbody></table>
+<p>Every command that changes something first prints the exact commands and asks. <code>--dry-run</code> only prints, <code>--yes</code> does not ask, <code>--json</code> is for scripts.</p>
+</div></details>
+<p class=\"note\">Shell scripts run in Git for Windows' bash, PowerShell scripts with <code>-ExecutionPolicy Bypass</code>. The Windows builds compile and pass <code>go vet</code>, but few have run on real Windows machines yet: <a href=\"${corerepo}/issues/new\">report what breaks</a>.</p>
+</div>"
+    wintable="<div class=\"wrap w\"><table>
+<thead><tr><th>App</th><th>Version</th><th>Commands</th><th>Description</th><th>Runs as</th><th></th></tr></thead>
+<tbody id=\"wrows\">
+${wrows}
+</tbody></table></div>"
+  fi
+
   # Signing: a badge, and the by-hand setup with the key and its fingerprint.
   local signed='' pretty='' siglevel='Optional TrustAll' keysteps=''
   if [[ -n $SAUR_KEY && $SAUR_SIGN != 0 && -f $OUT/key.asc ]]; then
@@ -1400,7 +1490,6 @@ gpg --import key.asc && gpg --verify add.asc add && sudo bash add")
 :root[data-theme="light"] { --bg:#f3f3f3; --surface:#ffffff; --raise:#e9e9e9; --fg:#141414; --mute:#5b5b5b; --line:#d6d6d6;
   --silver:color-mix(in srgb, var(--silver-base), black 50%); --tint:0%; color-scheme:light; }
 body { --acc:var(--brand); }
-body[data-tab="experimental"] { --acc:var(--brand-ex); }
 body { --acc-t:color-mix(in srgb, var(--acc), white var(--tint)); --ex-t:color-mix(in srgb, var(--brand-ex), white var(--tint)); }
 * { box-sizing:border-box; }
 html { background:var(--bg); }
@@ -1445,8 +1534,25 @@ details.manual pre { background:var(--bg); }
 .tab[aria-selected="true"] { background:var(--acc); border-color:var(--acc); color:#fff; }
 .tab[aria-selected="true"] small { color:#ffffffc0; }
 .panel { padding:16px 0 0; }
-.s, .x { display:none; }
-body[data-tab="stable"] .s, body[data-tab="experimental"] .x, body[data-tab="all"] .s, body[data-tab="all"] .x { display:block; }
+.s, .a, .w { display:none; }
+body[data-tab="stable"] .s, body[data-tab="all"] .s, body[data-tab="all"] .a, body[data-tab="windows"] .w { display:block; }
+body[data-tab="windows"] .core { display:none; }
+.core { margin:22px 0 0; padding:14px 16px; background:var(--surface); border:1px solid var(--line); border-left:3px solid var(--brand); border-radius:8px; }
+.core h2 { margin:0 0 4px; font-size:17px; color:var(--fg); }
+.core pre { background:var(--bg); }
+.core .foot { margin:12px 0 0; font-size:13px; }
+.tag { font:12px ui-monospace,monospace; font-weight:500; padding:1px 8px; margin-left:6px; border:1px solid var(--line); border-radius:99px; color:var(--silver); vertical-align:2px; }
+.cg { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:8px 14px; align-items:center; }
+.cg .cmd, .steps .cmd { margin:0; }
+.lbl { color:var(--silver); font-size:13px; font-weight:500; }
+.steps { margin:0 0 14px; padding:0 0 0 22px; color:var(--mute); }
+.steps li { margin:0 0 12px; } .steps li::marker { color:var(--acc-t); font-weight:700; }
+.steps span { display:block; margin:0 0 5px; }
+.note { font-size:13px; }
+table.ref td { padding:6px 10px; } table.ref td:first-child { white-space:nowrap; } table.ref tr:last-child td { border-bottom:0; }
+td.cmds code { display:inline-block; margin:0 6px 2px 0; color:var(--fg); }
+td.kind { font-size:13px; color:var(--silver); white-space:nowrap; } td.kind small { display:block; color:var(--mute); white-space:normal; }
+body[data-tab="windows"] #sort { display:none; }
 .bar { display:flex; gap:8px; margin:4px 0 12px; }
 .bar input, .bar select { padding:9px 12px; border:1px solid var(--line); border-radius:8px; background:var(--surface); }
 .bar input { flex:1; min-width:0; }
@@ -1473,12 +1579,14 @@ kbd { font:11px ui-monospace,monospace; padding:0 5px; border:1px solid var(--li
   .tab { padding:8px 11px; } .tab .rn { display:none; }
   pre { white-space:pre-wrap; word-break:break-all; }
   thead { display:none; }
-  #rows tr { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 12px; padding:10px 2px; border-bottom:1px solid var(--line); }
-  #rows tr[hidden] { display:none; }
-  #rows td { padding:0; border:0; }
+  .cg { grid-template-columns:minmax(0,1fr); gap:4px; } .cg .lbl { margin-top:6px; }
+  #rows tr, #wrows tr { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 12px; padding:10px 2px; border-bottom:1px solid var(--line); }
+  #rows tr[hidden], #wrows tr[hidden] { display:none; }
+  #rows td, #wrows td { padding:0; border:0; }
   td.pkg { order:1; flex:1 1 auto; } td.act { order:2; }
   td.desc { order:3; flex-basis:100%; }
-  td.ver, td.repo, td.r { order:4; font-size:12px; color:var(--mute); }
+  td.ver, td.repo, td.r, td.cmds, td.kind { order:4; font-size:12px; color:var(--mute); }
+  table.ref td { display:block; padding:0 0 2px; border:0; } table.ref tr { display:block; padding:6px 0; border-bottom:1px solid var(--line); }
   .hint { display:none; }
 }
 </style>
@@ -1499,11 +1607,12 @@ kbd { font:11px ui-monospace,monospace; padding:0 5px; border:1px solid var(--li
 </nav>
 </header>
 <h1><span>Szmelc AUR</span><small>SAUR</small></h1>
-<p>${count} packages from Szmelc.INC, rebuilt automatically whenever their source changes.</p>
-<div class="stats"><span><b>${st_n}</b> stable</span><span><b>${ex_n}</b> experimental</span><span><b>${total}</b> in total</span><span>last build <b>${last}</b></span>${signed}</div>
-<div class="tabs" role="tablist" aria-label="Channel">
+<p>${st_n} packages from Szmelc.INC, rebuilt automatically whenever their source changes.</p>
+<div class="stats"><span><b>${st_n}</b> stable</span>$( if [[ -n $core ]]; then printf '<span><b>%s</b> for Windows</span>' "$win_n"; fi )<span><b>${total}</b> in total</span><span>last build <b>${last}</b></span>${signed}</div>
+${corebox}
+<div class="tabs" role="tablist" aria-label="Packages">
 <button class="tab" role="tab" data-f="stable" aria-selected="false">Stable<small><span class="rn">[${strepo}] </span>${st_n}</small></button>
-<button class="tab" role="tab" data-f="experimental" aria-selected="false">Experimental<small><span class="rn">[${exrepo}] </span>${ex_n}</small></button>
+${wintab}
 <button class="tab" role="tab" data-f="all" aria-selected="true">All<small>${count}</small></button>
 </div>
 <div class="panel">
@@ -1511,45 +1620,50 @@ kbd { font:11px ui-monospace,monospace; padding:0 5px; border:1px solid var(--li
 <p><b>[${strepo}]</b> is the stable channel: the default branch of every repo. Add it once:</p>
 <div class="cmd"><pre>curl -fsSL ${SAUR_URL}/add | sudo bash</pre><button class="cp" data-cp="curl -fsSL ${SAUR_URL}/add | sudo bash">copy</button></div>
 </div>
-<div class="x">
-<p><b>[${exrepo}]</b> is the experimental channel: every other branch, work in progress. Packages, commands and man pages end in <code>${SAUR_EX_SUFFIX}</code>, so they install next to the stable ones. Add both channels:</p>
-<div class="cmd"><pre>curl -fsSL ${SAUR_URL}/add-ex | sudo bash</pre><button class="cp" data-cp="curl -fsSL ${SAUR_URL}/add-ex | sudo bash">copy</button></div>
-</div>
-<details class="manual"><summary>Set it up by hand$( [[ -n $pretty ]] && printf ' or check the signatures first')</summary><div class="in">
+$( if ((ex_n)); then printf '<p class="a">Rows marked <span class="ch experimental">%s</span> are experimental builds of side branches, work in progress. Their packages, commands and man pages end in <code>%s</code>, so they install next to the stable ones. Both channels: <code>curl -fsSL %s/add-ex | sudo bash</code></p>\n' "$exrepo" "$SAUR_EX_SUFFIX" "$SAUR_URL"; fi )
+${winpanel}
+<details class="manual s"><summary>Set it up by hand$( [[ -n $pretty ]] && printf ' or check the signatures first')</summary><div class="in">
 $( if [[ -n $pretty ]]; then printf '<p>Every package, both databases and the add scripts are signed by one key. Fingerprint: <span class="fpr">%s</span> (also in the <a href="%s#readme">README</a>). The add script trusts this key for pacman and nothing else, then requires signatures.</p>\n' "$pretty" "$gh"; fi )
 <div class="cmd"><pre>${manual}</pre><button class="cp">copy</button></div>
 $( if [[ -n $verify ]]; then printf '<p>Read and verify the add script before it runs as root:</p>\n<div class="cmd"><pre>%s</pre><button class="cp">copy</button></div>\n' "$verify"; fi )
 </div></details>
 <div class="bar"><input id="q" type="search" placeholder="Filter packages…" aria-label="Filter packages"><select id="sort" aria-label="Sort packages"><option value="name">Name</option><option value="new">Newest</option><option value="size">Size</option></select></div>
-<div class="wrap"><table>
+<div class="wrap s"><table>
 <thead><tr><th>Package</th><th>Version</th><th class="repo">Repo</th><th>Description</th><th class="r">Built</th><th class="r">Size</th><th></th></tr></thead>
 <tbody id="rows">
 ${rows}
-</tbody></table>
-<p class="empty" id="empty">Nothing here yet.</p></div>
+</tbody></table></div>
+${wintable}
+<p class="empty" id="empty">Nothing here yet.</p>
 </div>
 <footer><span>Updated ${updated}</span><a href="packages.json">packages.json</a><a href="packages.txt">packages.txt</a><a href="feed.xml">feed.xml</a>$( [[ -n $pretty ]] && printf '<a href="key.asc">key.asc</a>')<a href="${gh}">source</a><a href="$(html_escape <<<"$home")">${homelabel}</a><span class="hint">Press <kbd>/</kbd> to filter</span></footer>
 </main>
 <script>
 const root = document.documentElement, q = document.getElementById('q'), empty = document.getElementById('empty');
 const tabs = document.querySelectorAll('.tab'), body = document.getElementById('rows'), sort = document.getElementById('sort');
+const wbody = document.getElementById('wrows'), valid = Array.from(tabs, (t) => t.dataset.f);
+// Windows visitors land on the Windows tab, everyone else on stable; a #hash always wins.
+const home = valid.includes('windows') && /Windows/.test(navigator.userAgent) ? 'windows' : 'stable';
 const themeBtn = document.getElementById('theme');
 const save = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 const load = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
 let ch = 'stable';
 const apply = () => {
   const s = q.value.toLowerCase();
+  const rows = ch === 'windows' && wbody ? wbody : body;
   let shown = 0;
-  for (const tr of body.rows) {
-    tr.hidden = !tr.textContent.toLowerCase().includes(s) || (ch !== 'all' && tr.dataset.ch !== ch);
+  for (const tr of rows.rows) {
+    tr.hidden = !tr.textContent.toLowerCase().includes(s) || (ch === 'stable' && tr.dataset.ch !== 'stable');
     if (!tr.hidden) shown++;
   }
   empty.style.display = shown ? 'none' : 'block';
-  document.querySelector('thead').hidden = !shown;
-  empty.textContent = s ? 'No packages match "' + q.value + '".' : 'No ' + ch + ' packages right now.';
+  rows.closest('table').tHead.hidden = !shown;
+  empty.textContent = s ? 'Nothing matches "' + q.value + '".'
+    : ch === 'windows' ? 'The Windows list could not be loaded; szmelc list shows it on Windows.' : 'No ' + ch + ' packages right now.';
 };
 const select = (f) => {
-  if (!['stable', 'experimental', 'all'].includes(f)) f = 'stable';
+  if (f === 'experimental') f = 'all'; // the old experimental tab: its packages are under All now
+  if (!valid.includes(f)) f = home;
   ch = f;
   document.body.dataset.tab = f;
   for (const t of tabs) t.setAttribute('aria-selected', String(t.dataset.f === f));
@@ -1593,7 +1707,7 @@ select(location.hash.slice(1));
 </body>
 </html>
 EOF
-  ok "site: $st_n stable + $ex_n experimental packages ($signed_n signed), add/add-ex, index.html, packages.json, feed.xml"
+  ok "site: $st_n stable + $ex_n experimental packages ($signed_n signed)${core:+, $win_n Windows apps}, add/add-ex, index.html, packages.json, feed.xml"
 }
 
 cmd_list() {
@@ -2165,9 +2279,12 @@ EOF
       "Write index.html, packages.json, packages.txt, feed.xml (Atom, 50 newest builds), key.asc" \
       "and the add/add-ex scripts into SAUR_OUT. With a signing key, add, add-ex, packages.json and" \
       "packages.txt get .asc signatures and the add scripts trust that key and require signatures." \
-      "index.html: Stable / Experimental / All tabs (link one with #stable, #experimental, #all)," \
-      "filter (press /), sort, dark theme with a light toggle, links to SAUR_HOMEPAGE and GitHub." \
-      "Colors: SAUR_COLOR (accent, #105c5c), SAUR_EX_COLOR (experimental, #750f0f)," \
+      "index.html: a Szmelc Core box (install lines for Arch, Linux/macOS/FreeBSD and Windows), then" \
+      "Stable / Windows / All tabs (link one with #stable, #windows, #all; Windows browsers open on" \
+      "#windows). All holds the experimental builds too. The Windows tab lists what Szmelc Core installs" \
+      "there, read from SAUR_CORE_URL/catalog.json with Core's own rule; empty SAUR_CORE_URL: no box, no tab." \
+      "Filter (press /), sort, dark theme with a light toggle, links to SAUR_HOMEPAGE and GitHub." \
+      "Colors: SAUR_COLOR (accent, #105c5c), SAUR_EX_COLOR (experimental badge, #750f0f)," \
       "SAUR_SILVER (second accent, #c0c0c0), SAUR_AQUA (rare highlight, #7fffd4)." ;;
     key) cat <<EOF
 ${B}saur key${R} [show [--json] | export | gen [-n NAME] [-e EMAIL] [-u] [-f] | upload]
