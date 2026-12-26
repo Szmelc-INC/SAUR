@@ -400,7 +400,7 @@ short_id() { local u=${1%.git}; u=${u#https://github.com/}; printf '%s' "$u"; }
 
 # A source is one branch of one repo. Its state key is the bare URL for the default
 # branch (or an explicitly pinned one) and URL#branch for every other branch.
-source_key() { if (($3)); then printf '%s' "$1"; else printf '%s#%s' "$1" "$2"; fi; } # url branch is_default
+source_key() { if (( ${3:-0} )); then printf '%s' "$1"; else printf '%s#%s' "$1" "$2"; fi; } # url branch is_default
 key_url() { printf '%s' "${1%%#*}"; }
 key_is_default() { [[ $1 != *#* ]]; }
 key_id() { if key_is_default "$1"; then short_id "$1"; else printf '%s#%s' "$(short_id "${1%%#*}")" "${1#*#}"; fi; }
@@ -471,6 +471,7 @@ list_sources() {
 _lsremote() {
   local url br hint out def defsha sha
   IFS=$'\t' read -r url br hint <<<"$1"
+  hint=${hint:--}  # empty field would collapse on read (tab is IFS whitespace)
   if [[ $br != - ]]; then
     sha=$(GIT_TERMINAL_PROMPT=0 timeout 60 git ls-remote "$url" "refs/heads/$br" 2>/dev/null | awk 'NR == 1 { print $1 }') || true
     printf '%s\t%s\t%s\t1\t%s\t%s\n' "$url" "$br" "${sha:-?}" "$hint" "$br"
